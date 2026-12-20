@@ -1932,6 +1932,7 @@ export default function App() {
             }
             careerLevelRef.current = level;
             updateCareer((s) => ({ ...s, seenIntro: { ...s.seenIntro, [level.id]: true } }));
+            engineRef.current?.setPlayerName(careerSave.name);
             engineRef.current?.startCareerLevel(level, careerSave.perks);
           }}
         />
@@ -1944,6 +1945,7 @@ export default function App() {
           onPitch={() => engineRef.current?.pitchNextKidBall()}
           onSwing={() => engineRef.current?.swingKidBat()}
           onRestart={() => {
+            engineRef.current?.setPlayerName(careerSave.name);
             if (kidGame.career && careerLevelRef.current) {
               engineRef.current?.startCareerLevel(careerLevelRef.current, careerSave.perks);
             } else {
@@ -1962,6 +1964,7 @@ export default function App() {
           onChangeMode={(m) => {
             careerLevelRef.current = null;
             engineRef.current?.setPerks(careerSave.perks);
+            engineRef.current?.setPlayerName(careerSave.name);
             engineRef.current?.setKidMode(m);
           }}
           onChangeAim={(a) => engineRef.current?.setKidAim(a)}

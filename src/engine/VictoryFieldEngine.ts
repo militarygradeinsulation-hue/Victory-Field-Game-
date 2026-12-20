@@ -21,6 +21,7 @@ import { buildStadiumBowl, type StadiumBuildResult } from './geometry/stadium';
 import { buildConcourseVenues, type VenueBuildResult } from './geometry/venues';
 import { BaseballPhysics } from './physics';
 import { RiggedPlayers } from './geometry/riggedPlayers';
+import { FanCrowd } from './geometry/crowdFans';
 import { PITCHES, gauss, inZone, type PitchType, type PitcherProfile, type ThrownPitch } from './batting/pitches';
 import { choosePitch, learn, newHitterBook, type HitterBook } from './batting/pitcherBrain';
 import { aiHitterSwing, callPlay, evaluateSwing, type AiHitter, type Contact, type PlayCall, type SwingInput } from './batting/contact';
@@ -229,6 +230,8 @@ export class VictoryFieldEngine {
   private duelAiSwing: { swing: boolean; input?: SwingInput } | null = null;
   private duelSwingDone = false;
   private rigs: RiggedPlayers | null = null;
+  private fans!: FanCrowd;
+  private lastFanUpdate = 0;
   private trafficLevel = 0.3;
   private constructionActive = false;
 
@@ -321,6 +324,11 @@ export class VictoryFieldEngine {
     this.skyline = buildIndianapolisSkyline(maxAniso);
     this.actors = buildActors(this.stadium.seatSlots);
     if (typeof window !== 'undefined' && /[?&]debug\b/.test(window.location.search)) (window as unknown as { __vf: unknown }).__vf = this;
+    this.fans = new FanCrowd(this.actors.crowd.slots);
+    this.actors.group.add(this.fans.group);
+    // the old block crowd stays only as an invisible click target
+    (this.actors.crowd.bodies.material as THREE.Material).visible = false;
+    (this.actors.crowd.heads.material as THREE.Material).visible = false;
     this.rigs = new RiggedPlayers(this.actors.players, `${import.meta.env.BASE_URL}models/ballplayer.glb`);
     this.physics = new BaseballPhysics(this.field.wallPoints);
 
@@ -1192,6 +1200,7 @@ export class VictoryFieldEngine {
     this.kidGame.playLabel = '';
     this.kidGame.pitchInfo = undefined;
     if (mode === 'duel') this.setupDuel(diff, null);
+    this.dressPlayers();
     this.returnCameraToPlate();
     this.syncMatchToScoreboard();
     this.updateScoreboardTexture();
@@ -1257,6 +1266,7 @@ export class VictoryFieldEngine {
   public exitKidGame() {
     this.envLock = null;
     this.kidGame.active = false;
+    this.dressPlayers();
     this.kidGame.phase = 'ready';
     this.followBallCamera = false;
     this.field.derbyTargetsGroup.visible = false;
@@ -1763,6 +1773,7 @@ export class VictoryFieldEngine {
     this.duelIdx = (this.duelIdx + 1) % this.duelLineup.length;
     d.batter = { ...this.duelLineup[this.duelIdx] };
     this.atBatPrev = undefined;
+    this.dressPlayers();
   }
 
   private duelInningEnd(): boolean {
@@ -1808,11 +1819,45 @@ export class VictoryFieldEngine {
       kg.hintText = kg.reach ? 'Drag the circle where the ball will cross. Space or tap to swing.' : 'Space or tap SWING when the ball reaches the plate.';
     }
     kg.career = { levelId: level.id, title: level.title, objectives: level.objectives.map((o) => ({ label: o.label, done: false })) };
+    this.dressPlayers();
     this.returnCameraToPlate();
     this.syncMatchToScoreboard();
     this.updateScoreboardTexture();
     this.callbacks.onGameUpdate({ ...this.gameState });
     this.emitKid();
+  }
+
+  private playerName = 'ROOKIE';
+  public setPlayerName(name: string) {
+    this.playerName = (name || 'Rookie').toUpperCase().slice(0, 14);
+  }
+
+  /** Dresses the scene for the current mode: who bats, names on jerseys, batter handedness. */
+  private dressPlayers() {
+    const kg = this.kidGame;
+    const b = this.actors.players.batter;
+    let hand: 'R' | 'L' = 'R';
+    if (kg.active && kg.mode === 'duel' && kg.duel) {
+      hand = kg.duel.batter.bats;
+      this.rigs?.setBattingTeam('away');
+      const num = String(((kg.duel.batter.name.length * 7) % 60) + 1);
+      this.rigs?.setNameplate('batter', kg.duel.batter.name.split(' ').slice(-1)[0], num);
+      this.rigs?.setNameplate('pitcher', this.playerName, '27');
+    } else if (kg.active) {
+      this.rigs?.setBattingTeam('home');
+      this.rigs?.setNameplate('batter', this.playerName, '27');
+      this.rigs?.setNameplate('pitcher', (this.atBatPitcher.name.replace(/".*"\s*/, '').split(' ').slice(-1)[0] || 'ACE'), String((this.atBatPitcher.name.length * 3) % 50 + 10));
+    } else {
+      this.rigs?.setBattingTeam('away');
+      this.rigs?.setNameplate('batter', 'MERCER', '27');
+      this.rigs?.setNameplate('pitcher', 'CALLOWAY', '34');
+    }
+    if (b) {
+      b.homePos.x = hand === 'L' ? 3.6 : -3.6;
+      b.group.position.x = b.homePos.x;
+      b.group.rotation.y = hand === 'L' ? -Math.PI * 0.48 : Math.PI * 0.48;
+    }
+    this.rigs?.setBatterHand(hand);
   }
 
   public setPerks(perks: { contact: number; power: number; eye: number; clutch: number; command: number }) {
@@ -2630,6 +2675,19 @@ export class VictoryFieldEngine {
       }
       crowd.bodies.instanceMatrix.needsUpdate = true;
       crowd.heads.instanceMatrix.needsUpdate = true;
+      const fanDt = Math.min(0.5, this.elapsed - this.lastFanUpdate);
+      this.lastFanUpdate = this.elapsed;
+      this.fans.update({
+        elapsed: this.elapsed,
+        dt: fanDt,
+        cheer: this.cheerTimer,
+        wave: this.waveProgress,
+        ballInPlay: this.physics.active && !this.physics.isPitch,
+        ball: this.actors.baseball.position,
+        fill: this.targetAttendancePct,
+        fillRank: this.crowdFillRank,
+        umbrellas: this.weather === 'rain' || this.weather === 'storm',
+      });
     }
 
     // Confetti burst update

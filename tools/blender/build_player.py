@@ -87,8 +87,6 @@ for p in body.data.polygons:
         k = 'Jersey' if c.z > 4.25 else 'Skin'
     elif c.z > 5.08:
         k = 'Skin'
-    elif 3.42 < c.z < 3.56 and ax < 0.7:
-        k = 'Belt'
     elif c.z >= 3.42:
         k = 'Jersey'
     else:
@@ -175,6 +173,91 @@ add_prop('Bat', make_bat, 'Bat', 'hand.R')
 # Glove on left hand
 add_prop('Glove', lambda: bpy.ops.mesh.primitive_uv_sphere_add(radius=0.3, location=(1.76, -0.05, 3.02), segments=16, ring_count=10), 'Leather', 'hand.L')
 bpy.data.objects['Glove'].scale = (0.75, 1.1, 1.25)
+
+# ---------------------------------------------------------------- face, hair, uniform trim and gear
+for k, c, r in [('Eye', (0.95, 0.95, 0.93), 0.3), ('Iris', (0.06, 0.04, 0.03), 0.2), ('Hair', (0.08, 0.06, 0.05), 0.7),
+                ('Mouth', (0.35, 0.12, 0.1), 0.6), ('Trim', (0.70, 0.10, 0.16), 0.6), ('Helmet', (0.08, 0.12, 0.2), 0.18),
+                ('Gear', (0.07, 0.09, 0.13), 0.45), ('BackDecal', (1, 1, 1), 0.7), ('ChestDecal', (1, 1, 1), 0.7)]:
+    MATS[k] = mk(k, c, r)
+
+
+def sphere(name, loc, r, mat, bone, scale=(1, 1, 1), seg=12, rings=8):
+    o = add_prop(name, lambda: bpy.ops.mesh.primitive_uv_sphere_add(radius=r, location=loc, segments=seg, ring_count=rings), mat, bone)
+    o.scale = scale
+    return o
+
+
+HZ = 5.62  # head center height
+for sx in (-1, 1):
+    sphere(f'EyeW{sx}', (0.14 * sx, -0.37, HZ + 0.05), 0.065, 'Eye', 'head', (1, 0.6, 1))
+    sphere(f'Iris{sx}', (0.14 * sx, -0.415, HZ + 0.05), 0.035, 'Iris', 'head')
+    sphere(f'Ear{sx}', (0.42 * sx, 0.0, HZ), 0.1, 'Skin', 'head', (0.5, 0.9, 1.2))
+    add_prop(f'Brow{sx}', lambda sx=sx: bpy.ops.mesh.primitive_cube_add(size=1, location=(0.14 * sx, -0.39, HZ + 0.15)), 'Hair', 'head').scale = (0.12, 0.03, 0.025)
+sphere('Nose', (0, -0.43, HZ - 0.04), 0.07, 'Skin', 'head', (0.8, 1.0, 1.2))
+add_prop('Mouth', lambda: bpy.ops.mesh.primitive_cube_add(size=1, location=(0, -0.385, HZ - 0.2)), 'Mouth', 'head').scale = (0.15, 0.03, 0.025)
+sphere('HairBack', (0, 0.1, HZ + 0.02), 0.42, 'Hair', 'head', (1.0, 0.95, 0.9), 16, 10)
+
+# batting helmet with ear flap on the pitcher's side (+X for a right-handed hitter)
+sphere('Helmet', (0, 0.02, HZ + 0.12), 0.47, 'Helmet', 'head', (1.0, 1.08, 0.9), 20, 12)
+add_prop('HelmetFlap', lambda: bpy.ops.mesh.primitive_cylinder_add(radius=0.2, depth=0.06, location=(0.46, 0.0, HZ - 0.08), vertices=16, rotation=(0, math.pi / 2, 0)), 'Helmet', 'head')
+add_prop('HelmetBrim', lambda: bpy.ops.mesh.primitive_cylinder_add(radius=0.28, depth=0.04, location=(0, -0.44, HZ + 0.16), vertices=16), 'Helmet', 'head').scale = (1.05, 0.7, 1)
+
+# catcher / umpire gear
+mask = add_prop('Mask', lambda: bpy.ops.mesh.primitive_cylinder_add(radius=0.36, depth=0.5, location=(0, -0.3, HZ), vertices=12, rotation=(math.pi / 2, 0, 0)), 'Gear', 'head')
+mask.scale = (1, 1, 0.9)
+add_prop('ChestPro', lambda: bpy.ops.mesh.primitive_cube_add(size=1, location=(0, -0.5, 4.35)), 'Gear', 'chest').scale = (0.95, 0.12, 1.15)
+for sx, side in ((-1, 'R'), (1, 'L')):
+    add_prop(f'Shin{side}', lambda sx=sx: bpy.ops.mesh.primitive_cube_add(size=1, location=(0.44 * sx, -0.22, 1.1)), 'Gear', f'shin.{side}').scale = (0.32, 0.12, 1.35)
+
+# uniform trim: belt, placket, sock stripes
+add_prop('Belt', lambda: bpy.ops.mesh.primitive_torus_add(major_radius=0.56, minor_radius=0.06, location=(0, 0, 3.47)), 'Belt', 'hips').scale = (1.06, 0.74, 1.4)
+add_prop('Placket', lambda: bpy.ops.mesh.primitive_cube_add(size=1, location=(0, -0.47, 4.25)), 'Trim', 'chest').scale = (0.05, 0.02, 1.25)
+for sx, side in ((-1, 'R'), (1, 'L')):
+    add_prop(f'SockStripe{side}', lambda sx=sx: bpy.ops.mesh.primitive_torus_add(major_radius=0.2, minor_radius=0.035, location=(0.44 * sx, 0.0, 1.05)), 'Trim', f'shin.{side}')
+
+
+def curved_plate(name, mat, bone, z0, z1, front, a=0.74, b=0.5, half_w=0.5):
+    """A patch wrapped around the torso ellipse; UVs run left-to-right as seen from outside."""
+    import bmesh
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    uv = bm.loops.layers.uv.new()
+    cols = 10
+    rows = 2
+    verts = []
+    for j in range(rows + 1):
+        row = []
+        for i in range(cols + 1):
+            u = i / cols
+            x = (-half_w + u * 2 * half_w)
+            # u runs left-to-right for a viewer facing the plate: +X is the viewer's right on the front, left on the back
+            px = x if front else -x
+            t = max(-1, min(1, px / a))
+            py = b * math.sqrt(max(0.0, 1 - t * t)) * (-1 if front else 1)
+            z = z0 + (z1 - z0) * j / rows
+            row.append((bm.verts.new((px, py, z)), u, j / rows))
+        verts.append(row)
+    for j in range(rows):
+        for i in range(cols):
+            q = [verts[j][i], verts[j][i + 1], verts[j + 1][i + 1], verts[j + 1][i]]
+            f = bm.faces.new([v[0] for v in q])
+            for loop, v in zip(f.loops, q):
+                loop[uv].uv = (v[1], v[2])
+    bm.to_mesh(me)
+    bm.free()
+    o = bpy.data.objects.new(name, me)
+    scene.collection.objects.link(o)
+    o.data.materials.append(MATS[mat])
+    mw = o.matrix_world.copy()
+    o.parent = rig
+    o.parent_type = 'BONE'
+    o.parent_bone = bone
+    o.matrix_world = mw
+    return o
+
+
+curved_plate('BackPlate', 'BackDecal', 'chest', 3.85, 4.9, front=False, a=0.76, b=0.5)
+curved_plate('ChestPlate', 'ChestDecal', 'chest', 4.25, 4.78, front=True, a=0.76, b=0.5)
 
 # ---------------------------------------------------------------- animation helpers
 rest_q = {b.name: b.matrix_local.to_quaternion() for b in rig.data.bones}

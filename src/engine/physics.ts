@@ -180,6 +180,91 @@ export class BaseballPhysics {
     this.lastDistanceFt = 0;
   }
 
+  /** Launches a batted ball with explicit exit velocity, launch angle and spray. */
+  public launchCustom(exitMph: number, launchDeg: number, sprayDeg: number, backspin = 26, sidespin = 0) {
+    this.active = true;
+    this.isPitch = false;
+    this.bounceCount = 0;
+    this.hitWall = false;
+    this.pos.set(0, 3.1, -0.5);
+    this.launchOrigin.copy(this.pos);
+    const speed = exitMph / FT_PER_SEC_TO_MPH;
+    const elev = THREE.MathUtils.degToRad(launchDeg);
+    const azim = THREE.MathUtils.degToRad(sprayDeg);
+    this.vel.set(Math.sin(azim) * Math.cos(elev) * speed, Math.sin(elev) * speed, -Math.cos(azim) * Math.cos(elev) * speed);
+    this.spin.set(Math.cos(azim) * backspin, sidespin, Math.sin(azim) * backspin);
+    this.maxHeightFt = this.pos.y;
+    this.lastExitVeloMph = exitMph;
+    this.lastLaunchDeg = launchDeg;
+    this.lastDistanceFt = 0;
+  }
+
+  /**
+   * Dry-runs a batted ball through the same simulation the player watches,
+   * then restores the live state. Used to decide hits, outs and home runs
+   * before the ball is shown, so the call always matches what happens on screen.
+   */
+  public simulateBattedBall(exitMph: number, launchDeg: number, sprayDeg: number, backspin = 26, sidespin = 0) {
+    const save = {
+      pos: this.pos.clone(), vel: this.vel.clone(), spin: this.spin.clone(), active: this.active, isPitch: this.isPitch,
+      bounce: this.bounceCount, maxH: this.maxHeightFt, origin: this.launchOrigin.clone(), ev: this.lastExitVeloMph,
+      la: this.lastLaunchDeg, dist: this.lastDistanceFt, wall: this.hitWall,
+    };
+    this.launchCustom(exitMph, launchDeg, sprayDeg, backspin, sidespin);
+    let t = 0;
+    let hang = 0;
+    let landX = 0;
+    let landZ = 0;
+    let homer = false;
+    let wallHit = false;
+    let landed = false;
+    while (this.active && t < 14) {
+      this.step(1 / 60);
+      t += 1 / 60;
+      if (this.hitWall) wallHit = true;
+      if (!landed && this.bounceCount > 0) {
+        landed = true;
+        hang = t;
+        landX = this.pos.x;
+        landZ = this.pos.z;
+      }
+      if (!wallHit && !landed && this.pos.z < -210) {
+        for (const seg of this.wallSegments) {
+          const d = (this.pos.x - seg.a.x) * seg.normal.x + (this.pos.z - seg.a.z) * seg.normal.z;
+          if (d >= 0) continue;
+          const abX = seg.b.x - seg.a.x;
+          const abZ = seg.b.z - seg.a.z;
+          const proj = ((this.pos.x - seg.a.x) * abX + (this.pos.z - seg.a.z) * abZ) / (abX * abX + abZ * abZ);
+          if (proj >= 0 && proj <= 1) {
+            homer = true;
+            break;
+          }
+        }
+        if (homer) break;
+      }
+    }
+    if (!landed) {
+      hang = t;
+      landX = this.pos.x;
+      landZ = this.pos.z;
+    }
+    const maxH = this.maxHeightFt;
+    const carry = Math.hypot(landX, landZ + 0.5);
+    this.pos.copy(save.pos);
+    this.vel.copy(save.vel);
+    this.spin.copy(save.spin);
+    this.active = save.active;
+    this.isPitch = save.isPitch;
+    this.bounceCount = save.bounce;
+    this.maxHeightFt = save.maxH;
+    this.launchOrigin.copy(save.origin);
+    this.lastExitVeloMph = save.ev;
+    this.lastLaunchDeg = save.la;
+    this.lastDistanceFt = save.dist;
+    this.hitWall = save.wall;
+    return { homer, wallHit, hang, landX, landZ, carry, maxH };
+  }
+
   public step(dt: number) {
     if (!this.active) return;
 

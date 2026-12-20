@@ -145,7 +145,7 @@ export interface ChallengeItem {
 
 export interface ScoreHistoryEntry {
   id: string;
-  mode: 'derby' | 'match' | 'practice';
+  mode: 'derby' | 'match' | 'practice' | 'career' | 'duel';
   difficulty: 'easy' | 'allstar' | 'pro';
   score: number;
   homeRuns: number;

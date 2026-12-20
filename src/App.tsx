@@ -3,6 +3,8 @@ import { BottomDock } from './components/BottomDock';
 import { BroadcastTicker } from './components/BroadcastTicker';
 import { FranchiseStudioModal, type StudioTab } from './components/FranchiseStudioModal';
 import { KidsGameHud } from './components/KidsGameHud';
+import { CareerHub, type CareerResult } from './components/CareerHub';
+import { CAREER, PERK_MAX, loadCareer, saveCareer, xpLevel, type CareerLevel, type CareerSave, type PerkId } from './data/careerData';
 import { LiveBusinessHud } from './components/LiveBusinessHud';
 import { LiveOpsBanner } from './components/LiveOpsBanner';
 import { NeighborhoodMapPanel } from './components/NeighborhoodMapPanel';
@@ -108,6 +110,17 @@ export default function App() {
   const [introOpen, setIntroOpen] = useState<boolean>(() => !franchise.introSeen);
   const [activeScenario, setActiveScenario] = useState<StoryScenario | null>(null);
 
+  const [careerOpen, setCareerOpen] = useState(false);
+  const [careerSave, setCareerSave] = useState<CareerSave>(() => loadCareer());
+  const [careerResult, setCareerResult] = useState<CareerResult | null>(null);
+  const careerLevelRef = useRef<CareerLevel | null>(null);
+  const updateCareer = useCallback((fn: (s: CareerSave) => CareerSave) => {
+    setCareerSave((prev) => {
+      const next = fn(prev);
+      saveCareer(next);
+      return next;
+    });
+  }, []);
   const [kidGame, setKidGame] = useState<KidGameState>({
     active: false,
     mode: 'derby',
@@ -645,6 +658,25 @@ export default function App() {
         },
         onHomeRunHit: () => {
           bumpChallenge('chal-first-hr', 1);
+        },
+        onCareerFinished: ({ levelId, won, stars, objectives }) => {
+          const level = CAREER.find((l) => l.id === levelId);
+          if (!level) return;
+          setCareerSave((prev) => {
+            const best = prev.stars[levelId] ?? 0;
+            const newStars = Math.max(0, stars - best);
+            const xpGained = won ? Math.round(level.xp * (best === 0 ? 1 : 0.25) + newStars * 60) : 25;
+            const before = xpLevel(prev.xp);
+            const xp = prev.xp + xpGained;
+            const pointsGained = xpLevel(xp) - before;
+            const next = { ...prev, xp, points: prev.points + pointsGained, stars: { ...prev.stars, [levelId]: Math.max(best, stars) } };
+            saveCareer(next);
+            window.setTimeout(() => {
+              setCareerResult({ level, won, stars, objectives, xpGained, pointsGained });
+              setCareerOpen(true);
+            }, 2600);
+            return next;
+          });
         },
         onRoundFinished: (entry) => {
           if (entry.mode === 'practice') return;
@@ -1632,6 +1664,10 @@ export default function App() {
             engineRef.current?.startKidGame(kidGame.difficulty);
           }
         }}
+        onOpenCareer={() => {
+          setCareerResult(null);
+          setCareerOpen(true);
+        }}
         onToggleAudio={handleToggleAudio}
         onToggleMusic={() => {
           const next = !musicOn;
@@ -1869,17 +1905,68 @@ export default function App() {
         onPreviewVoice={handlePreviewVoice}
       />
 
+      {careerOpen && (
+        <CareerHub
+          save={careerSave}
+          result={careerResult}
+          onClose={() => {
+            setCareerOpen(false);
+            setCareerResult(null);
+          }}
+          onDismissResult={() => setCareerResult(null)}
+          onRename={(name) => updateCareer((s) => ({ ...s, name }))}
+          onSpendPerk={(id: PerkId) =>
+            updateCareer((s) =>
+              s.points > 0 && s.perks[id] < PERK_MAX ? { ...s, points: s.points - 1, perks: { ...s.perks, [id]: s.perks[id] + 1 } } : s,
+            )
+          }
+          onPlay={(level) => {
+            setCareerOpen(false);
+            setCareerResult(null);
+            setDrawerTab(null);
+            setOwnerOpen(false);
+            setAutoSim(false);
+            if (!audioOn) {
+              setAudioOn(true);
+              engineRef.current?.setAudioEnabled(true);
+            }
+            careerLevelRef.current = level;
+            updateCareer((s) => ({ ...s, seenIntro: { ...s.seenIntro, [level.id]: true } }));
+            engineRef.current?.setPlayerName(careerSave.name);
+            engineRef.current?.startCareerLevel(level, careerSave.perks);
+          }}
+        />
+      )}
+
       {/* Playable Batting HUD */}
       {kidGame.active ? (
         <KidsGameHud
           state={kidGame}
           onPitch={() => engineRef.current?.pitchNextKidBall()}
           onSwing={() => engineRef.current?.swingKidBat()}
-          onRestart={() => engineRef.current?.startKidGame(kidGame.difficulty, kidGame.mode)}
+          onRestart={() => {
+            engineRef.current?.setPlayerName(careerSave.name);
+            if (kidGame.career && careerLevelRef.current) {
+              engineRef.current?.startCareerLevel(careerLevelRef.current, careerSave.perks);
+            } else {
+              engineRef.current?.startKidGame(kidGame.difficulty, kidGame.mode === 'career' ? 'match' : kidGame.mode);
+            }
+          }}
+          onAim={(x, y) => engineRef.current?.setKidAimPoint(x, y)}
+          onThrowDuel={(t, x, y, m) => engineRef.current?.throwDuelPitch(t, x, y, m)}
+          onOpenCareer={() => {
+            setCareerResult(null);
+            setCareerOpen(true);
+          }}
           onTogglePause={() => engineRef.current?.setKidPaused(!Boolean(kidGame.paused))}
           onReplay={() => engineRef.current?.triggerInstantReplay()}
           onChangeDifficulty={(d) => engineRef.current?.setKidDifficulty(d)}
-          onChangeMode={(m) => engineRef.current?.setKidMode(m)}
+          onChangeMode={(m) => {
+            careerLevelRef.current = null;
+            engineRef.current?.setPerks(careerSave.perks);
+            engineRef.current?.setPlayerName(careerSave.name);
+            engineRef.current?.setKidMode(m);
+          }}
           onChangeAim={(a) => engineRef.current?.setKidAim(a)}
           onExit={() => engineRef.current?.exitKidGame()}
         />

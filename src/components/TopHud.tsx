@@ -1,4 +1,5 @@
 import {
+  Trophy,
   Briefcase,
   Calendar,
   CircleDot,
@@ -34,6 +35,7 @@ interface TopHudProps {
   trafficHeavy?: boolean;
   onToggleOwner: () => void;
   onTogglePlayGame: () => void;
+  onOpenCareer?: () => void;
   onToggleAudio: () => void;
   onToggleMusic: () => void;
   onToggleVoice: () => void;
@@ -60,6 +62,7 @@ export function TopHud({
   trafficHeavy,
   onToggleOwner,
   onTogglePlayGame,
+  onOpenCareer,
   onToggleAudio,
   onToggleMusic,
   onToggleVoice,
@@ -153,6 +156,17 @@ export function TopHud({
           <CircleDot className="h-3.5 w-3.5 shrink-0" />
           <span>{isPlayingGame ? 'Exit' : 'Bat'}</span>
         </button>
+        {onOpenCareer && (
+          <button
+            onClick={onOpenCareer}
+            title="Career: Road to Victory Field"
+            aria-label="Career mode"
+            className="flex items-center gap-1 rounded-md px-2 sm:px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-[#d4a34b] text-slate-950 hover:bg-[#e3b55f]"
+          >
+            <Trophy className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden sm:inline">Career</span>
+          </button>
+        )}
         <button
           onClick={onOpenStudio}
           aria-label="Franchise Studio: Schedule, Entertainers, Trail, Board, Academy & Voice"

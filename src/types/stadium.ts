@@ -49,8 +49,8 @@ export interface GameSnapshot {
 }
 
 export type DifficultyMode = 'easy' | 'allstar' | 'pro';
-export type PlayableGameMode = 'practice' | 'derby' | 'match';
-export type PitchKind = 'Fastball' | 'Curveball' | 'Changeup';
+export type PlayableGameMode = 'practice' | 'derby' | 'match' | 'career' | 'duel';
+export type PitchKind = string;
 export type AimZone = 'lf' | 'cf' | 'rf';
 
 export interface KidGameState {
@@ -87,6 +87,29 @@ export interface KidGameState {
   hitTargetBonus: boolean;
   paused?: boolean;
   hintText?: string;
+  /** live pitch shown on the strike-zone pad; x/y are plate coordinates in feet */
+  pitchInfo?: { type: string; short: string; mph: number; color: string; x: number; y: number; strike: boolean; revealed: boolean; progress: number };
+  aimX?: number;
+  aimY?: number;
+  /** radius of the bat's sweet area in feet; 0 means auto-aim */
+  reach?: number;
+  abMarks?: { x: number; y: number; short: string; color: string; res: 'S' | 'B' | 'F' | 'X' | 'H' }[];
+  scouting?: string;
+  playLabel?: string;
+  opponent?: { name: string; team: string; bio: string };
+  stats?: { pa: number; ab: number; h: number; hr: number; xbh: number; rbi: number; bb: number; k: number; maxEv: number; onbase: number };
+  career?: { levelId: string; title: string; objectives: { label: string; done: boolean }[]; won?: boolean; stars?: number };
+  duel?: {
+    batter: { name: string; pos: string; bats: 'R' | 'L'; contact: number; power: number; eye: number };
+    arsenal: string[];
+    k: number;
+    bb: number;
+    h: number;
+    r: number;
+    pitchCount: number;
+    fatigue: number;
+    target?: { x: number; y: number };
+  };
 }
 
 export interface ConcessionItem {

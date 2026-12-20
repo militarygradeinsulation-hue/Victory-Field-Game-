@@ -1,5 +1,7 @@
-import { useState } from 'react';
-import { Flame, Pause, Play, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Check, Flame, Pause, Play, RotateCcw, SlidersHorizontal, Trophy, X } from 'lucide-react';
+import { StrikeZonePad } from './StrikeZonePad';
+import { DuelControls } from './DuelControls';
 import type { AimZone, DifficultyMode, KidGameState, PlayableGameMode } from '../types/stadium';
 
 interface KidsGameHudProps {
@@ -13,6 +15,9 @@ interface KidsGameHudProps {
   onChangeMode: (m: PlayableGameMode) => void;
   onChangeAim: (a: AimZone) => void;
   onExit: () => void;
+  onAim?: (x: number, y: number) => void;
+  onThrowDuel?: (type: string, x: number, y: number, meter: number) => void;
+  onOpenCareer?: () => void;
 }
 
 export function KidsGameHud({
@@ -26,8 +31,34 @@ export function KidsGameHud({
   onChangeMode,
   onChangeAim,
   onExit,
+  onAim,
+  onThrowDuel,
+  onOpenCareer,
 }: KidsGameHudProps) {
   const [showOptions, setShowOptions] = useState(false);
+  const [target, setTarget] = useState<{ x: number; y: number } | null>(null);
+  const isDuel = state.mode === 'duel';
+  const isCareer = state.mode === 'career' || !!state.career;
+
+  // Arrow keys / WASD nudge the aim circle
+  useEffect(() => {
+    if (!state.active || isDuel || !(state.reach && state.reach > 0) || !onAim) return;
+    const onKey = (e: KeyboardEvent) => {
+      const step = e.shiftKey ? 0.2 : 0.08;
+      const k = e.key.toLowerCase();
+      let dx = 0;
+      let dy = 0;
+      if (k === 'arrowleft' || k === 'a') dx = -step;
+      else if (k === 'arrowright' || k === 'd') dx = step;
+      else if (k === 'arrowup' || k === 'w') dy = step;
+      else if (k === 'arrowdown' || k === 's') dy = -step;
+      else return;
+      e.preventDefault();
+      onAim((state.aimX ?? 0) + dx, (state.aimY ?? 2.45) + dy);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [state.active, state.reach, state.aimX, state.aimY, isDuel, onAim]);
 
   if (!state.active) return null;
 
@@ -78,8 +109,32 @@ export function KidsGameHud({
             >
               3-Inning Game
             </button>
+            <button
+              onClick={() => {
+                onChangeMode('duel');
+                setShowOptions(false);
+              }}
+              className={`rounded px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                isDuel ? 'bg-[#b51e2e] text-white' : 'text-slate-300 hover:bg-white/10'
+              }`}
+            >
+              Pitcher's Duel
+            </button>
+            {onOpenCareer && (
+              <button
+                onClick={() => {
+                  onOpenCareer();
+                  setShowOptions(false);
+                }}
+                className={`rounded px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                  isCareer ? 'bg-[#d4a34b] text-slate-950 font-semibold' : 'text-slate-300 hover:bg-white/10'
+                }`}
+              >
+                Career
+              </button>
+            )}
           </div>
-          <div className="flex items-center gap-0.5 rounded-md bg-white/8 p-0.5">
+          {!isCareer && <div className="flex items-center gap-0.5 rounded-md bg-white/8 p-0.5">
             {(['easy', 'allstar', 'pro'] as DifficultyMode[]).map((d) => (
               <button
                 key={d}
@@ -94,9 +149,54 @@ export function KidsGameHud({
                 {d === 'easy' ? 'Easy' : d === 'allstar' ? 'All-Star' : 'Pro'}
               </button>
             ))}
-          </div>
+          </div>}
         </div>
       )}
+
+      {/* Info + strike zone pad row */}
+      <div className="flex w-full max-w-[500px] items-end justify-between gap-2">
+        <div className="pointer-events-auto flex min-w-0 max-w-[60%] flex-col gap-1">
+          {state.career && (
+            <div className="rounded-lg border border-white/12 px-2.5 py-1.5 text-[11px]" style={{ backgroundColor: 'rgba(11,17,26,0.85)' }}>
+              <div className="mb-0.5 flex items-center gap-1 font-semibold text-[#d4a34b]">
+                <Trophy className="h-3 w-3" /> {state.career.title}
+              </div>
+              {state.career.objectives.map((o, i) => (
+                <div key={i} className={`flex items-center gap-1 ${o.done ? 'text-emerald-300' : 'text-slate-300'}`}>
+                  {o.done ? <Check className="h-3 w-3 shrink-0" /> : <span className="h-3 w-3 shrink-0 rounded-full border border-slate-500" />}
+                  <span className="truncate">{o.label}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {(state.opponent || isDuel) && state.mode !== 'practice' && (
+            <div className="truncate rounded-md px-2 py-1 text-[10px] text-slate-300" style={{ backgroundColor: 'rgba(11,17,26,0.7)' }}>
+              {isDuel && state.duel
+                ? `AB: ${state.duel.batter.name} (${state.duel.batter.pos}, bats ${state.duel.batter.bats}) · K ${state.duel.k} · BB ${state.duel.bb} · H ${state.duel.h} · ${state.duel.pitchCount} pitches`
+                : `P: ${state.opponent?.name}${state.stats && state.stats.pa > 0 ? ` · You ${state.stats.h}-for-${state.stats.ab}${state.stats.hr ? `, ${state.stats.hr} HR` : ''}${state.stats.bb ? `, ${state.stats.bb} BB` : ''}` : ''}`}
+            </div>
+          )}
+          {state.playLabel && state.phase === 'result' && (
+            <div className="truncate rounded-md px-2 py-1 font-mono text-[10px] text-[#fbbf24]" style={{ backgroundColor: 'rgba(11,17,26,0.7)' }}>
+              {state.playLabel}
+            </div>
+          )}
+          {state.scouting && !isDuel && state.phase !== 'pitching' && (
+            <div className="truncate rounded-md px-2 py-1 text-[10px] italic text-sky-200" style={{ backgroundColor: 'rgba(11,17,26,0.7)' }}>
+              Scouting: {state.scouting}
+            </div>
+          )}
+        </div>
+        <StrikeZonePad
+          state={state}
+          mode={isDuel ? 'pitch' : 'bat'}
+          mirror={isDuel}
+          onAim={onAim}
+          onSwing={onSwing}
+          target={isDuel ? (target ?? { x: 0, y: 2.55 }) : null}
+          onTarget={(x, y) => setTarget({ x, y })}
+        />
+      </div>
 
       {/* Sleek Single-Band Batting Dock tucked cleanly at the bottom edge */}
       <div
@@ -149,7 +249,7 @@ export function KidsGameHud({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            <div className="flex items-center gap-0.5 rounded bg-white/8 p-0.5">
+            {!isDuel && <div className="flex items-center gap-0.5 rounded bg-white/8 p-0.5">
               {([
                 ['lf', 'LF'],
                 ['cf', 'CF'],
@@ -166,7 +266,7 @@ export function KidsGameHud({
                   {label}
                 </button>
               ))}
-            </div>
+            </div>}
             <button
               onClick={onReplay}
               aria-label="Instant replay"
@@ -206,8 +306,12 @@ export function KidsGameHud({
           </div>
         </div>
 
+        {isDuel && onThrowDuel && <DuelControls state={state} target={target} onThrow={onThrowDuel} />}
+        {isDuel && (
+          <div className="mt-1 truncate text-[11px] text-slate-200">{state.lastBanner}</div>
+        )}
         {/* Thin Timing Meter + Primary Action Side by Side */}
-        <div className="mt-2 flex items-center gap-2.5">
+        {!isDuel && <div className="mt-2 flex items-center gap-2.5">
           <div className="flex-1 min-w-0">
             <div className="relative h-4 w-full overflow-hidden rounded-full border border-white/15 bg-slate-900">
               <div
@@ -231,7 +335,7 @@ export function KidsGameHud({
             <div className="mt-1 flex items-center justify-between gap-2 text-[11px] leading-none">
               <span className="text-slate-200 truncate">{state.lastBanner}</span>
               {state.phase === 'pitching' && (
-                <span className="font-mono text-sky-300 shrink-0">{state.pitchKind}</span>
+                <span className="font-mono shrink-0" style={{ color: state.pitchInfo?.revealed ? state.pitchInfo.color : '#7dd3fc' }}>{state.pitchInfo?.revealed ? `${state.pitchInfo.type} ${state.pitchInfo.mph}` : 'reading…'}</span>
               )}
               {state.phase === 'result' && state.lastDistanceFt > 0 && (
                 <span className="font-mono text-[#fbbf24] shrink-0">{state.lastDistanceFt} ft</span>
@@ -278,7 +382,7 @@ export function KidsGameHud({
               </button>
             )}
           </div>
-        </div>
+        </div>}
       </div>
     </div>
   );

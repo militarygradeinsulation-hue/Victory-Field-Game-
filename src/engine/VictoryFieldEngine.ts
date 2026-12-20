@@ -10,7 +10,6 @@ import type {
   GameSnapshot,
   InteractiveHitEvent,
   KidGameState,
-  PitchKind,
   PlayableGameMode,
   WeatherMode,
 } from '../types/stadium';
@@ -21,6 +20,11 @@ import { buildIndianapolisSkyline, type SkylineBuildResult } from './geometry/sk
 import { buildStadiumBowl, type StadiumBuildResult } from './geometry/stadium';
 import { buildConcourseVenues, type VenueBuildResult } from './geometry/venues';
 import { BaseballPhysics } from './physics';
+import { RiggedPlayers } from './geometry/riggedPlayers';
+import { PITCHES, gauss, inZone, type PitchType, type PitcherProfile, type ThrownPitch } from './batting/pitches';
+import { choosePitch, learn, newHitterBook, type HitterBook } from './batting/pitcherBrain';
+import { aiHitterSwing, callPlay, evaluateSwing, type AiHitter, type Contact, type PlayCall, type SwingInput } from './batting/contact';
+import { DUEL_ARSENAL, DUEL_LINEUP, QUICK_PITCHER, type CareerLevel } from '../data/careerData';
 
 export interface EngineCallbacks {
   onGameUpdate: (state: GameSnapshot) => void;
@@ -39,7 +43,10 @@ export interface EngineCallbacks {
     hits: number;
   }) => void;
   onHomeRunHit?: () => void;
+  onCareerFinished?: (result: { levelId: string; won: boolean; stars: number; objectives: { label: string; done: boolean }[] }) => void;
 }
+
+const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
 const _vec3 = new THREE.Vector3();
 const _vec3b = new THREE.Vector3();
@@ -210,6 +217,18 @@ export class VictoryFieldEngine {
   private opsHeatmapVisible = false;
   private reducedMotion = false;
   private kidPaused = false;
+  // At-bat engine: adaptive pitcher AI, location-based contact, Career and Pitcher's Duel
+  private atBatPitch: ThrownPitch | null = null;
+  private atBatPrev: ThrownPitch | undefined;
+  private hitterBook: HitterBook = newHitterBook();
+  private atBatPitcher: PitcherProfile = QUICK_PITCHER.easy;
+  private careerLevel: CareerLevel | null = null;
+  private perks = { contact: 0, power: 0, eye: 0, clutch: 0, command: 0 };
+  private duelLineup: AiHitter[] = [];
+  private duelIdx = 0;
+  private duelAiSwing: { swing: boolean; input?: SwingInput } | null = null;
+  private duelSwingDone = false;
+  private rigs: RiggedPlayers | null = null;
   private trafficLevel = 0.3;
   private constructionActive = false;
 
@@ -301,6 +320,8 @@ export class VictoryFieldEngine {
     this.venues = buildConcourseVenues(maxAniso);
     this.skyline = buildIndianapolisSkyline(maxAniso);
     this.actors = buildActors(this.stadium.seatSlots);
+    if (typeof window !== 'undefined' && /[?&]debug\b/.test(window.location.search)) (window as unknown as { __vf: unknown }).__vf = this;
+    this.rigs = new RiggedPlayers(this.actors.players, `${import.meta.env.BASE_URL}models/ballplayer.glb`);
     this.physics = new BaseballPhysics(this.field.wallPoints);
 
     this.scene.add(
@@ -803,12 +824,17 @@ export class VictoryFieldEngine {
     this.setCameraPreset(kind === 'merch' ? 'teamstore' : 'concessions');
   }
 
+  /** Career levels pin the time and weather so the story scene holds while you play. */
+  private envLock: { hour: number; weather: WeatherMode } | null = null;
+
   public setHourOfDay(hour: number) {
+    if (this.envLock) return;
     this.hourOfDay = ((hour % 24) + 24) % 24;
     this.applyEnvironmentState();
   }
 
   public setWeather(mode: WeatherMode) {
+    if (this.envLock) return;
     this.weather = mode;
     this.applyEnvironmentState();
     this.audio.setRainLevel(mode === 'rain' ? 0.55 : mode === 'storm' ? 1.0 : 0);
@@ -1063,16 +1089,24 @@ export class VictoryFieldEngine {
 
   private returnCameraToPlate() {
     this.followBallCamera = false;
-    this.camGoalPos.set(0, 8.6, 26);
-    this.camGoalTarget.set(0, 4.5, -155);
+    if (this.kidGame.active && this.kidGame.mode === 'duel') {
+      this.camGoalPos.set(2.5, 10.5, -84);
+      this.camGoalTarget.set(0, 3.2, 0);
+      this.camGoalFov = this.getResponsiveFov(34, this.camera.aspect);
+      this.camTransitioning = true;
+      return;
+    }
+    // behind the catcher; the umpire steps aside while you bat so he never blocks the pitch
+    this.camGoalPos.set(0.4, 8.2, 19);
+    this.camGoalTarget.set(0, 4.2, -155);
     this.camGoalFov = this.getResponsiveFov(52, this.camera.aspect);
     this.camTransitioning = true;
   }
 
   private syncMatchToScoreboard() {
-    if (this.kidGame.mode === 'match') {
+    if (this.kidGame.mode === 'match' || this.kidGame.mode === 'career' || this.kidGame.mode === 'duel') {
       this.gameState.inning = this.kidGame.inning;
-      this.gameState.isTop = false;
+      this.gameState.isTop = this.kidGame.mode === 'duel';
       this.gameState.homeScore = this.kidGame.homeScore;
       this.gameState.awayScore = this.kidGame.awayScore;
       this.gameState.outs = this.kidGame.outs;
@@ -1140,6 +1174,24 @@ export class VictoryFieldEngine {
     this.field.derbyTargetsGroup.visible = mode === 'derby' || isPractice;
     this.strikeZoneGuide.visible = true;
     this.actors.baseball.position.set(0.8, 5.4, -59);
+    this.careerLevel = null;
+    this.envLock = null;
+    this.hitterBook = newHitterBook();
+    this.atBatPrev = undefined;
+    this.atBatPitch = null;
+    this.atBatPitcher = QUICK_PITCHER[diff];
+    this.kidGame.stats = { pa: 0, ab: 0, h: 0, hr: 0, xbh: 0, rbi: 0, bb: 0, k: 0, maxEv: 0, onbase: 0 };
+    this.kidGame.abMarks = [];
+    this.kidGame.reach = this.batterReach();
+    this.kidGame.aimX = 0;
+    this.kidGame.aimY = 2.45;
+    this.kidGame.opponent = { name: this.atBatPitcher.name, team: mode === 'match' ? 'Toledo' : this.atBatPitcher.team, bio: this.atBatPitcher.bio };
+    this.kidGame.duel = undefined;
+    this.kidGame.career = undefined;
+    this.kidGame.scouting = '';
+    this.kidGame.playLabel = '';
+    this.kidGame.pitchInfo = undefined;
+    if (mode === 'duel') this.setupDuel(diff, null);
     this.returnCameraToPlate();
     this.syncMatchToScoreboard();
     this.updateScoreboardTexture();
@@ -1203,6 +1255,7 @@ export class VictoryFieldEngine {
   }
 
   public exitKidGame() {
+    this.envLock = null;
     this.kidGame.active = false;
     this.kidGame.phase = 'ready';
     this.followBallCamera = false;
@@ -1214,33 +1267,79 @@ export class VictoryFieldEngine {
     this.callbacks.onKidGameUpdate?.({ ...this.kidGame });
   }
 
-  public pitchNextKidBall() {
-    if (!this.kidGame.active || this.kidGame.phase !== 'ready') return;
-    if (this.kidGame.mode === 'derby' && this.kidGame.pitchesLeft <= 0) return;
+  // ------------------------------------------------------------------ at-bat engine
+  private isMatchLike() {
+    return this.kidGame.mode === 'match' || this.kidGame.mode === 'career';
+  }
 
-    const cfg = this.getDifficultyConfig(this.kidGame.difficulty);
-    const r = Math.random();
-    let kind: PitchKind = 'Fastball';
-    let speedMult = 1.0;
-    if (this.kidGame.difficulty !== 'easy') {
-      if (r < 0.30) {
-        kind = 'Curveball';
-        speedMult = 1.18;
-      } else if (r < 0.56) {
-        kind = 'Changeup';
-        speedMult = 1.32;
-      }
-    } else if (r < 0.35) {
-      kind = 'Changeup';
-      speedMult = 1.12;
+  /** Radius of the bat's sweet area in feet; 0 means the game aims for you. */
+  private batterReach(): number {
+    const kg = this.kidGame;
+    if (kg.mode === 'duel') return 0;
+    if (kg.difficulty === 'easy' || kg.mode === 'practice') return 0;
+    return (kg.difficulty === 'allstar' ? 0.56 : 0.44) + this.perks.contact * 0.035;
+  }
+
+  private emitKid() {
+    const kg = this.kidGame;
+    if (kg.career && kg.phase !== 'finished' && this.careerLevel) {
+      kg.career = { ...kg.career, objectives: this.evaluateObjectives(false, false) };
     }
+    this.callbacks.onKidGameUpdate?.({ ...kg });
+  }
 
-    this.kidGame.pitchKind = kind;
-    this.kidPitchDuration = (this.kidGame.mode === 'practice' ? cfg.pitchDur * 1.18 : cfg.pitchDur) * speedMult;
-    this.kidGame.phase = 'pitching';
-    this.kidGame.timingProgress = 0;
-    this.kidGame.hitTargetBonus = false;
-    this.kidGame.lastBanner = `${kind} — tap field or Space to swing!`;
+  private pushMark(pt: ThrownPitch, res: 'S' | 'B' | 'F' | 'X' | 'H') {
+    const spec = PITCHES[pt.type];
+    this.kidGame.abMarks = [...(this.kidGame.abMarks ?? []).slice(-7), { x: pt.x, y: pt.y, short: spec.short, color: spec.color, res }];
+    if (this.kidGame.mode !== 'duel' && this.kidGame.difficulty !== 'easy' && this.atBatPitcher.smarts >= 0.3 && pt.intent) {
+      this.kidGame.scouting = `${this.atBatPitcher.name.split(' ').slice(-1)[0]} ${pt.intent}.`;
+    }
+  }
+
+  public setKidAimPoint(x: number, y: number) {
+    this.kidGame.aimX = THREE.MathUtils.clamp(x, -1.6, 1.6);
+    this.kidGame.aimY = THREE.MathUtils.clamp(y, 0.6, 4.4);
+    if (this.kidGame.phase !== 'pitching') this.callbacks.onKidGameUpdate?.({ ...this.kidGame });
+  }
+
+  public pitchNextKidBall() {
+    const kg = this.kidGame;
+    if (!kg.active || kg.phase !== 'ready' || kg.mode === 'duel') return;
+    if (kg.mode === 'derby' && kg.pitchesLeft <= 0) return;
+    const cfg = this.getDifficultyConfig(kg.difficulty);
+    let pitch = choosePitch(this.atBatPitcher, this.hitterBook, {
+      balls: kg.balls,
+      strikes: kg.strikes,
+      outs: kg.outs,
+      runnersOn: kg.bases.filter(Boolean).length,
+      pitchCount: this.gameState.pitchCount,
+      last: this.atBatPrev,
+      sharpness: kg.difficulty === 'easy' ? 0.1 : kg.difficulty === 'allstar' ? 0.55 : 1,
+    });
+    if (kg.mode === 'practice' || kg.mode === 'derby') {
+      // batting practice: mostly hittable strikes, still with real pitch types
+      if (!pitch.strike || Math.random() < 0.55) {
+        const x = gauss() * 0.3;
+        const y = 2.55 + gauss() * 0.3;
+        pitch = { ...pitch, x, y, strike: inZone(x, y) };
+      }
+    }
+    this.startPitchFlight(pitch, kg.mode === 'practice' ? cfg.pitchDur * 1.18 : cfg.pitchDur);
+    kg.lastBanner = `${Math.round(pitch.mph)} mph — read it and swing!`;
+    this.callbacks.onKidGameUpdate?.({ ...kg });
+  }
+
+  private startPitchFlight(pitch: ThrownPitch, baseDur: number) {
+    const kg = this.kidGame;
+    this.atBatPitch = pitch;
+    kg.pitchKind = pitch.type;
+    this.kidPitchDuration = baseDur * (92 / pitch.mph);
+    kg.phase = 'pitching';
+    kg.timingProgress = 0;
+    kg.hitTargetBonus = false;
+    kg.playLabel = '';
+    const spec = PITCHES[pitch.type];
+    kg.pitchInfo = { type: pitch.type, short: spec.short, mph: Math.round(pitch.mph), color: spec.color, x: pitch.x, y: pitch.y, strike: pitch.strike, revealed: false, progress: 0 };
     this.kidPitchElapsed = 0;
     this.kidSwung = false;
     this.kidSwingTimer = 0;
@@ -1249,185 +1348,476 @@ export class VictoryFieldEngine {
     this.actors.baseball.position.set(0.8, 5.9, -56.5);
     this.gameState.pitchCount += 1;
     this.audio.playPitchWhoosh();
-    this.callbacks.onKidGameUpdate?.({ ...this.kidGame });
+    this.rigs?.play('pitcher', 'pitch', 0.62);
   }
 
   public swingKidBat() {
-    if (!this.kidGame.active || this.kidGame.phase !== 'pitching' || this.kidSwung) return;
+    const kg = this.kidGame;
+    if (!kg.active || kg.phase !== 'pitching' || this.kidSwung || kg.mode === 'duel') return;
+    const pt = this.atBatPitch;
+    if (!pt) return;
     this.kidSwung = true;
     this.kidSwingTimer = 0.001;
+    this.rigs?.play('batter', 'swing', 0.1);
 
-    const p = this.kidGame.timingProgress;
-    const { sweetStart, sweetEnd } = this.kidGame;
-    const center = (sweetStart + sweetEnd) / 2;
-    const halfW = (sweetEnd - sweetStart) / 2;
-    const distFromCenter = Math.abs(p - center);
-    const aimDeg = this.getAimSprayDeg(this.kidGame.aim);
-    // Natural pull/push adjustment from swing timing!
-    const timingShift = (p - center) * -32;
-    const sprayDeg = THREE.MathUtils.clamp(aimDeg + timingShift, -36, 36);
+    const center = (kg.sweetStart + kg.sweetEnd) / 2;
+    const risp = kg.bases[1] || kg.bases[2];
+    const window = ((kg.sweetEnd - kg.sweetStart) / 2) * (1 + (risp ? this.perks.clutch * 0.07 : 0)) * (1 + this.perks.contact * 0.03);
+    const timingErr = kg.timingProgress - center;
+    const reach = this.batterReach();
+    const auto = reach === 0;
+    const lift = kg.mode === 'derby' ? 0.2 : 0.1;
+    const aimX = auto ? pt.x + gauss() * 0.04 : (kg.aimX ?? 0);
+    const aimY = auto ? pt.y - lift + gauss() * 0.04 : (kg.aimY ?? 2.45);
+    const contact = evaluateSwing(pt, {
+      timingErr,
+      timingWindow: window,
+      aimX,
+      aimY,
+      reach: auto ? 0.62 : reach,
+      power: 0.55 + this.perks.power * 0.07,
+      bats: 'R',
+      sprayBias: this.getAimSprayDeg(kg.aim) * (auto ? 1 : 0.6),
+    });
+    if (kg.mode === 'derby') kg.pitchesLeft = Math.max(0, kg.pitchesLeft - 1);
+    learn(this.hitterBook, pt, { swung: true, timingErr, whiff: contact.kind === 'whiff', hard: contact.kind === 'inplay' && contact.ev >= 98 });
+    this.resolveContact(pt, contact, true);
+  }
 
-    if (this.kidGame.mode === 'derby') {
-      this.kidGame.pitchesLeft = Math.max(0, this.kidGame.pitchesLeft - 1);
-    }
-
-    if (distFromCenter <= halfW * 0.48) {
-      // CRUSHED HOME RUN!
-      this.audio.playBatCrack(1.0);
-      this.audio.playCheer(1.0);
-      this.physics.launchBattedBall('homerun', sprayDeg);
-      const tel = this.physics.getTelemetry();
-      this.activeRecord = [this.physics.pos.clone()];
-      this.lastReplayLabel = `HOME RUN · ${tel.lastExitVeloMph.toFixed(0)} mph`;
-      this.kidGame.lastExitVeloMph = tel.lastExitVeloMph;
-      this.kidGame.streak += 1;
-      const mult = Math.min(3, 1 + Math.floor((this.kidGame.streak - 1) / 2));
-      const basePts = this.kidGame.difficulty === 'pro' ? 500 : this.kidGame.difficulty === 'allstar' ? 350 : 250;
-      const bonus = this.kidGame.mode === 'practice' ? 0 : basePts * mult;
-      this.kidGame.score += bonus;
-      this.kidGame.homeRuns += 1;
-      this.kidGame.hits += 1;
-      this.kidGame.stars += 3;
-      this.kidGame.lastPoints = bonus;
-      if (this.kidGame.mode === 'match') {
-        const res = this.advanceBases(this.kidGame.bases, 4);
-        this.kidGame.bases = res.bases;
-        this.kidGame.homeScore += res.runs;
-        this.kidGame.strikes = 0;
-        this.kidGame.balls = 0;
-        this.kidGame.lastBanner =
-          res.runs > 1
-            ? `HOME RUN! ${res.runs}-RUN BLAST! (${tel.lastExitVeloMph.toFixed(0)} mph)`
-            : `SOLO HOME RUN! (${tel.lastExitVeloMph.toFixed(0)} mph)`;
-      } else if (this.kidGame.mode === 'practice') {
-        this.kidGame.lastBanner = `PERFECT SWING! Practice Home Run (${tel.lastExitVeloMph.toFixed(0)} mph)!`;
-        this.kidGame.hintText = 'Great timing! Try switching to HR Derby when ready.';
-      } else {
-        this.kidGame.lastBanner =
-          mult > 1
-            ? `HOME RUN! ${mult}x STREAK (${tel.lastExitVeloMph.toFixed(0)} mph)!`
-            : `HOME RUN! CRUSHED (${tel.lastExitVeloMph.toFixed(0)} mph)!`;
+  /** Shared resolution for the player's swings and the AI hitter's swings. */
+  private resolveContact(pt: ThrownPitch, c: Contact, playerBatting: boolean) {
+    const kg = this.kidGame;
+    let finished = false;
+    if (c.kind === 'whiff') {
+      this.audio.playMittPop();
+      this.pushMark(pt, 'S');
+      kg.streak = 0;
+      kg.lastPoints = 0;
+      kg.lastExitVeloMph = 0;
+      const note = `Swing and miss (${c.timingNote})`;
+      if (kg.mode === 'duel') finished = this.duelStrike('Swing and miss', false);
+      else if (this.isMatchLike()) finished = this.recordMatchStrike(note);
+      else {
+        kg.lastBanner = `${note}${pt.strike ? '' : ' — that pitch was off the plate'}`;
+        if (kg.mode === 'practice') kg.hintText = c.timingNote === 'early' ? 'Wait a beat longer.' : c.timingNote === 'late' ? 'Start your swing sooner.' : 'Timing was good, so line the circle up with the ball.';
       }
-      this.followBallCamera = this.followStyle !== 'off';
-      this.cheerTimer = 4.6;
-      this.rowdieCelebrateTimer = 4.6;
-      this.waveProgress = 0;
-      this.spawnConfetti(new THREE.Vector3(0, 2, -20));
-      if (this.kidGame.mode !== 'practice') {
-        this.callbacks.onBattingBoost?.(6, 4500, 'Home Run excitement drew walk-up fans!');
-      }
-      this.callbacks.onHomeRunHit?.();
-      this.callbacks.onCommentary?.(
-        `High and deep — gone! ${tel.lastExitVeloMph.toFixed(0)} miles per hour off the bat!`,
-        'pbp',
-        true,
-      );
-    } else if (distFromCenter <= halfW * 1.15) {
-      // RIPPED DOUBLE!
-      this.audio.playBatCrack(0.82);
-      this.audio.playCheer(0.75);
-      this.physics.launchBattedBall('double', sprayDeg);
-      const tel = this.physics.getTelemetry();
-      this.activeRecord = [this.physics.pos.clone()];
-      this.lastReplayLabel = `DOUBLE · ${tel.lastExitVeloMph.toFixed(0)} mph`;
-      this.kidGame.lastExitVeloMph = tel.lastExitVeloMph;
-      this.kidGame.streak = 0;
-      const pts = this.kidGame.mode === 'practice' ? 0 : 150;
-      this.kidGame.score += pts;
-      this.kidGame.hits += 1;
-      this.kidGame.stars += 2;
-      this.kidGame.lastPoints = pts;
-      if (this.kidGame.mode === 'match') {
-        const res = this.advanceBases(this.kidGame.bases, 2);
-        this.kidGame.bases = res.bases;
-        this.kidGame.homeScore += res.runs;
-        this.kidGame.strikes = 0;
-        this.kidGame.balls = 0;
-        this.kidGame.lastBanner =
-          res.runs > 0 ? `DOUBLE! ${res.runs} run${res.runs > 1 ? 's' : ''} score!` : 'DOUBLE into the gap!';
-      } else {
-        this.kidGame.lastBanner = `AWESOME DOUBLE off the wall! (${tel.lastExitVeloMph.toFixed(0)} mph)`;
-        if (this.kidGame.mode === 'practice') {
-          this.kidGame.hintText = 'Solid rip! Swing right on the gold center bar for a home run.';
-        }
-      }
-      this.followBallCamera = this.followStyle !== 'off';
-      this.cheerTimer = 2.8;
-      if (this.kidGame.mode !== 'practice') {
-        this.callbacks.onBattingBoost?.(3, 1800, 'Big double energized the crowd!');
-      }
-      this.callbacks.onCommentary?.(`Lined hard into the gap for a double!`, 'pbp');
-    } else if (distFromCenter <= halfW * 1.65) {
-      // BASE HIT SINGLE!
-      this.audio.playBatCrack(0.62);
-      this.audio.playCheer(0.45);
-      this.physics.launchBattedBall('single', sprayDeg);
-      const tel = this.physics.getTelemetry();
-      this.activeRecord = [this.physics.pos.clone()];
-      this.lastReplayLabel = `BASE HIT · ${tel.lastExitVeloMph.toFixed(0)} mph`;
-      this.kidGame.lastExitVeloMph = tel.lastExitVeloMph;
-      this.kidGame.streak = 0;
-      const pts = this.kidGame.mode === 'practice' ? 0 : 75;
-      this.kidGame.score += pts;
-      this.kidGame.hits += 1;
-      this.kidGame.stars += 1;
-      this.kidGame.lastPoints = pts;
-      if (this.kidGame.mode === 'match') {
-        const res = this.advanceBases(this.kidGame.bases, 1);
-        this.kidGame.bases = res.bases;
-        this.kidGame.homeScore += res.runs;
-        this.kidGame.strikes = 0;
-        this.kidGame.balls = 0;
-        this.kidGame.lastBanner =
-          res.runs > 0 ? `RBI SINGLE! Run scores!` : 'BASE HIT! Runner on base!';
-      } else {
-        this.kidGame.lastBanner = `Base hit! Nice swing (${tel.lastExitVeloMph.toFixed(0)} mph)!`;
-      }
-      this.followBallCamera = this.followBallMode;
-      this.cheerTimer = 1.8;
-      this.callbacks.onCommentary?.(`Base hit! Clean swing.`, 'pbp');
-    } else {
-      // Foul / Strike
+    } else if (c.kind === 'foul') {
       this.audio.playFoulPing();
-      this.physics.launchBattedBall('foul', sprayDeg);
-      this.kidGame.lastExitVeloMph = 0;
-      this.kidGame.streak = 0;
-      this.kidGame.lastPoints = 0;
-      if (this.kidGame.mode === 'match') {
-        const finished = this.recordMatchStrike(p < center ? 'Foul early!' : 'Swung late — strike!');
-        if (finished) {
-          this.gameState.lastCall = this.kidGame.lastBanner;
-          this.syncMatchToScoreboard();
-          this.updateScoreboardTexture();
-          this.callbacks.onGameUpdate({ ...this.gameState });
-          this.callbacks.onKidGameUpdate?.({ ...this.kidGame });
-          return;
-        }
+      this.physics.launchBattedBall('foul', c.spray || 50);
+      this.pushMark(pt, 'F');
+      kg.streak = 0;
+      kg.lastPoints = 0;
+      if (kg.mode === 'duel' || this.isMatchLike()) {
+        if (kg.strikes < 2) kg.strikes += 1;
+        kg.lastBanner = `${kg.mode === 'duel' ? `${kg.duel?.batter.name} fouls it off` : 'Foul ball'} (${kg.balls}-${kg.strikes})`;
       } else {
-        this.kidGame.lastBanner = p < center ? 'A hair early — try waiting!' : 'Almost! Swing a touch sooner!';
-        this.kidGame.hintText =
-          p < center
-            ? 'Hint: Wait one beat longer before tapping Swing.'
-            : 'Hint: Tap Swing slightly earlier on the green zone.';
+        kg.lastBanner = `Foul ball — you were ${c.timingNote}.`;
       }
+    } else {
+      const sim = this.physics.simulateBattedBall(c.ev, c.la, c.spray, c.backspin, c.sidespin);
+      const fielders = Object.values(this.actors.players)
+        .filter((pl) => pl.team === 'home' && pl.role !== 'catcher')
+        .map((pl) => ({ role: pl.role, x: pl.homePos.x, z: pl.homePos.z }));
+      const call = callPlay(c, sim, fielders);
+      this.physics.launchCustom(c.ev, c.la, c.spray, c.backspin, c.sidespin);
+      this.activeRecord = [this.physics.pos.clone()];
+      kg.lastExitVeloMph = Math.round(c.ev);
+      kg.playLabel = `${cap(call.label)} · ${c.ev.toFixed(0)} mph · ${c.la.toFixed(0)}° · ${Math.round(sim.carry)} ft`;
+      this.lastReplayLabel = `${call.label.toUpperCase()} · ${c.ev.toFixed(0)} mph`;
+      this.pushMark(pt, call.kind === 'out' ? 'X' : 'H');
+      finished = playerBatting ? this.applyHitForPlayer(call, c) : this.applyHitForAi(call, c);
+      const big = call.kind === 'homerun' || call.kind === 'double' || call.kind === 'triple';
+      this.followBallCamera = big ? this.followStyle !== 'off' : this.followBallMode;
     }
-
-    if (this.kidGame.mode !== 'practice' && this.kidGame.score > this.kidGame.bestScore) {
-      this.kidGame.bestScore = this.kidGame.score;
+    this.atBatPrev = pt;
+    if (kg.phase !== 'finished' && !finished) {
+      kg.phase = 'result';
+      this.kidResultTimer = this.followBallCamera ? 3.6 : c.kind === 'inplay' ? 2.8 : 1.6;
+    }
+    if ((kg.mode === 'derby' || kg.mode === 'match') && kg.score > kg.bestScore) {
+      kg.bestScore = kg.score;
       try {
-        localStorage.setItem('vf-kids-best-score', String(this.kidGame.bestScore));
+        localStorage.setItem('vf-kids-best-score', String(kg.bestScore));
       } catch {
         // ignore
       }
     }
-
-    this.kidGame.phase = 'result';
-    this.kidResultTimer = this.followBallCamera ? 3.5 : 2.3;
-    this.gameState.lastCall = this.kidGame.lastBanner;
+    this.gameState.lastCall = kg.lastBanner;
     this.syncMatchToScoreboard();
     this.updateScoreboardTexture();
     this.callbacks.onGameUpdate({ ...this.gameState });
-    this.callbacks.onKidGameUpdate?.({ ...this.kidGame });
+    this.emitKid();
+  }
+
+  private applyHitForPlayer(call: PlayCall, c: Contact): boolean {
+    const kg = this.kidGame;
+    const st = kg.stats;
+    const ev = c.ev.toFixed(0);
+    if (st) st.maxEv = Math.max(st.maxEv, Math.round(c.ev));
+    if (call.kind === 'out') {
+      this.audio.playBatCrack(0.5);
+      kg.streak = 0;
+      kg.lastPoints = 0;
+      if (this.isMatchLike()) {
+        if (st) {
+          st.pa += 1;
+          st.ab += 1;
+        }
+        kg.balls = 0;
+        kg.strikes = 0;
+        kg.abMarks = [];
+        kg.outs += 1;
+        let runs = 0;
+        if (kg.outs < 3 && kg.bases[2] && /flied/.test(call.label)) {
+          kg.bases[2] = false;
+          runs = 1;
+          kg.homeScore += 1;
+          if (st) st.rbi += 1;
+        }
+        kg.lastBanner = `${cap(call.label)}${runs ? ' — sac fly, run scores!' : ''} (${kg.outs} out${kg.outs === 1 ? '' : 's'})`;
+        this.audio.playUmpireCall('out');
+        this.callbacks.onCommentary?.(`${cap(call.label)}.`, 'pbp');
+        if (kg.outs >= 3) return this.handleInningEnd();
+        if (runs) return this.checkWalkoff();
+        return false;
+      }
+      kg.lastBanner = `${cap(call.label)} (${ev} mph)`;
+      if (kg.mode === 'practice') {
+        kg.hintText = c.la < 10 ? 'Topped it: aim a little under the ball to lift it.' : c.la > 40 ? 'Got under it: aim a touch higher.' : 'Hit hard, right at a fielder. Pull or push it with timing.';
+      }
+      return false;
+    }
+    const bases = call.kind === 'homerun' ? 4 : call.kind === 'triple' ? 3 : call.kind === 'double' ? 2 : 1;
+    this.audio.playBatCrack(bases === 4 ? 1 : bases >= 2 ? 0.82 : 0.62);
+    this.audio.playCheer(bases === 4 ? 1 : bases >= 2 ? 0.75 : 0.45);
+    kg.hits += 1;
+    kg.stars += bases === 4 ? 3 : bases >= 2 ? 2 : 1;
+    if (st) {
+      st.pa += 1;
+      st.ab += 1;
+      st.h += 1;
+      st.onbase += 1;
+      if (bases >= 2) st.xbh += 1;
+      if (bases === 4) st.hr += 1;
+    }
+    if (bases === 4) kg.homeRuns += 1;
+    kg.streak = bases === 4 ? kg.streak + 1 : 0;
+    const mult = Math.min(3, 1 + Math.floor((Math.max(1, kg.streak) - 1) / 2));
+    const basePts = kg.difficulty === 'pro' ? 500 : kg.difficulty === 'allstar' ? 350 : 250;
+    const pts = kg.mode === 'practice' ? 0 : bases === 4 ? basePts * mult : bases >= 2 ? 150 : 75;
+    kg.score += pts;
+    kg.lastPoints = pts;
+    if (this.isMatchLike()) {
+      const res = this.advanceBases(kg.bases, bases);
+      kg.bases = res.bases;
+      kg.homeScore += res.runs;
+      if (st) st.rbi += res.runs;
+      kg.strikes = 0;
+      kg.balls = 0;
+      kg.abMarks = [];
+      kg.lastBanner =
+        bases === 4
+          ? res.runs > 1
+            ? `${res.runs}-RUN HOME RUN! (${ev} mph)`
+            : `SOLO HOME RUN! (${ev} mph)`
+          : `${cap(call.label)}${res.runs ? ` — ${res.runs === 1 ? 'a run scores' : `${res.runs} runs score`}!` : '!'}`;
+    } else {
+      kg.lastBanner =
+        bases === 4
+          ? kg.mode === 'derby' && mult > 1
+            ? `HOME RUN! ${mult}x STREAK (${ev} mph)`
+            : `HOME RUN! (${ev} mph)`
+          : `${cap(call.label)} (${ev} mph)`;
+    }
+    if (bases === 4) {
+      this.cheerTimer = 4.6;
+      this.rowdieCelebrateTimer = 4.6;
+      this.waveProgress = 0;
+      this.spawnConfetti(new THREE.Vector3(0, 2, -20));
+      this.rigs?.play('batter', 'celebrate');
+      if (kg.mode !== 'practice') this.callbacks.onBattingBoost?.(6, 4500, 'Home Run excitement drew walk-up fans!');
+      this.callbacks.onHomeRunHit?.();
+      this.callbacks.onCommentary?.(`High and deep — gone! ${ev} miles per hour off the bat!`, 'pbp', true);
+    } else {
+      this.cheerTimer = bases >= 2 ? 2.8 : 1.8;
+      if (bases >= 2 && kg.mode !== 'practice') this.callbacks.onBattingBoost?.(3, 1800, 'Big hit energized the crowd!');
+      this.callbacks.onCommentary?.(`${cap(call.label)}!`, 'pbp');
+    }
+    if (this.isMatchLike()) return this.checkWalkoff();
+    return false;
+  }
+
+  private applyHitForAi(call: PlayCall, c: Contact): boolean {
+    const kg = this.kidGame;
+    const d = kg.duel;
+    if (!d) return false;
+    const who = d.batter.name;
+    if (call.kind === 'out') {
+      this.audio.playBatCrack(0.5);
+      this.audio.playCheer(0.4);
+      kg.outs += 1;
+      kg.balls = 0;
+      kg.strikes = 0;
+      kg.abMarks = [];
+      let runs = 0;
+      if (kg.outs < 3 && kg.bases[2] && /flied/.test(call.label)) {
+        kg.bases[2] = false;
+        runs = 1;
+        kg.awayScore += 1;
+        d.r += 1;
+      }
+      kg.lastBanner = `${who} ${call.label}${runs ? ' — sac fly, a run scores' : ''} (${kg.outs} out${kg.outs === 1 ? '' : 's'})`;
+      this.cheerTimer = 1.6;
+      this.nextDuelBatter();
+      if (kg.outs >= 3) return this.duelInningEnd();
+      return false;
+    }
+    const bases = call.kind === 'homerun' ? 4 : call.kind === 'triple' ? 3 : call.kind === 'double' ? 2 : 1;
+    this.audio.playBatCrack(bases === 4 ? 1 : 0.7);
+    if (bases >= 2) this.audio.playBoo();
+    const res = this.advanceBases(kg.bases, bases);
+    kg.bases = res.bases;
+    kg.awayScore += res.runs;
+    d.r += res.runs;
+    d.h += 1;
+    kg.balls = 0;
+    kg.strikes = 0;
+    kg.abMarks = [];
+    kg.lastBanner = `${who}: ${call.label}${res.runs ? ` — ${res.runs === 1 ? 'a run scores' : `${res.runs} runs score`}` : ''} (${c.ev.toFixed(0)} mph)`;
+    this.callbacks.onCommentary?.(`${who} with a ${call.label}.`, 'pbp');
+    this.nextDuelBatter();
+    return false;
+  }
+
+  private finishTakenPitch() {
+    const kg = this.kidGame;
+    const pt = this.atBatPitch;
+    if (!pt) return;
+    let finished = false;
+    if (kg.mode !== 'duel') learn(this.hitterBook, pt, { swung: false });
+    this.pushMark(pt, pt.strike ? 'S' : 'B');
+    if (kg.mode === 'derby') {
+      kg.pitchesLeft = Math.max(0, kg.pitchesLeft - 1);
+      kg.streak = 0;
+      kg.lastBanner = pt.strike ? 'Taken for a strike. Swing at strikes in the Derby!' : 'Ball — good take, it still costs a pitch.';
+    } else if (kg.mode === 'practice') {
+      kg.lastBanner = pt.strike ? 'Strike — that one was hittable.' : 'Ball — nice take.';
+    } else if (kg.mode === 'duel') {
+      finished = pt.strike ? this.duelStrike('Called strike', true) : this.duelBall();
+    } else {
+      finished = pt.strike ? this.recordMatchStrike('Called strike') : this.recordBall();
+    }
+    this.atBatPrev = pt;
+    kg.lastPoints = 0;
+    if (!finished && kg.phase !== 'finished') {
+      kg.phase = 'result';
+      this.kidResultTimer = 1.4;
+    }
+    this.syncMatchToScoreboard();
+    this.updateScoreboardTexture();
+    this.callbacks.onGameUpdate({ ...this.gameState });
+    this.emitKid();
+  }
+
+  private forceWalk(): number {
+    const b = this.kidGame.bases;
+    let runs = 0;
+    if (b[0]) {
+      if (b[1]) {
+        if (b[2]) runs = 1;
+        b[2] = true;
+      }
+      b[1] = true;
+    }
+    b[0] = true;
+    return runs;
+  }
+
+  private recordBall(): boolean {
+    const kg = this.kidGame;
+    kg.balls += 1;
+    if (kg.balls >= 4) {
+      kg.balls = 0;
+      kg.strikes = 0;
+      const runs = this.forceWalk();
+      kg.homeScore += runs;
+      if (kg.stats) {
+        kg.stats.bb += 1;
+        kg.stats.pa += 1;
+        kg.stats.onbase += 1;
+        kg.stats.rbi += runs;
+      }
+      kg.abMarks = [];
+      this.atBatPrev = undefined;
+      kg.lastBanner = runs ? 'Ball four with the bases loaded — a run scores!' : 'Ball four. Take your base.';
+      this.audio.playUmpireCall('safe');
+      return this.checkWalkoff();
+    }
+    kg.lastBanner = `Ball ${kg.balls} (${kg.balls}-${kg.strikes})`;
+    return false;
+  }
+
+  // ------------------------------------------------------------------ Pitcher's Duel
+  private setupDuel(diff: DifficultyMode, level: CareerLevel | null) {
+    const kg = this.kidGame;
+    this.duelLineup = level?.lineup ?? DUEL_LINEUP[diff];
+    this.duelIdx = 0;
+    kg.duel = { batter: { ...this.duelLineup[0] }, arsenal: [...(level?.arsenal ?? DUEL_ARSENAL)], k: 0, bb: 0, h: 0, r: 0, pitchCount: 0, fatigue: 0 };
+    kg.inning = level?.setup.startInning ?? 1;
+    kg.totalInnings = level ? level.setup.startInning + level.setup.innings - 1 : 3;
+    kg.homeScore = level?.setup.home ?? 2;
+    kg.awayScore = level?.setup.away ?? 0;
+    kg.outs = level?.setup.outs ?? 0;
+    kg.bases = level ? ([...level.setup.bases] as [boolean, boolean, boolean]) : [false, false, false];
+    kg.opponent = { name: 'Opposing lineup', team: level ? 'the visitors' : diff === 'pro' ? 'Capital City Monarchs' : 'Ohio Valley Ironmen', bio: '' };
+    kg.reach = 0;
+    kg.lastBanner = level ? `${level.title} — protect the lead` : `Pitcher's Duel — protect a ${kg.homeScore}-${kg.awayScore} lead for ${kg.totalInnings} innings`;
+    kg.hintText = 'Pick a pitch, tap a target, then stop the meter in the center.';
+    this.field.derbyTargetsGroup.visible = false;
+  }
+
+  public throwDuelPitch(type: string, tx: number, ty: number, meter: number) {
+    const kg = this.kidGame;
+    const d = kg.duel;
+    if (!kg.active || kg.mode !== 'duel' || kg.phase !== 'ready' || !d) return;
+    const spec = PITCHES[type as PitchType];
+    if (!spec) return;
+    const m = THREE.MathUtils.clamp(meter, -1, 1);
+    const sd = Math.max(0.03, 0.05 + Math.abs(m) * 0.5 + d.fatigue * 0.25 - this.perks.command * 0.012);
+    const x = tx + gauss() * sd + m * 0.22;
+    const y = ty + gauss() * sd;
+    const mph = spec.mph + (Math.abs(m) < 0.12 ? 1.5 : 0) - d.fatigue * 3 + gauss() * 0.6;
+    const pitch: ThrownPitch = {
+      type: spec.type,
+      mph,
+      targetX: tx,
+      targetY: ty,
+      x,
+      y,
+      breakX: spec.breakX * (1 - d.fatigue * 0.3),
+      breakY: spec.breakY * (1 - d.fatigue * 0.3),
+      strike: inZone(x, y),
+      intent: '',
+    };
+    d.pitchCount += 1;
+    d.fatigue = Math.max(0, (d.pitchCount - 25) / 40);
+    d.target = { x: tx, y: ty };
+    this.duelAiSwing = aiHitterSwing(d.batter, pitch, { balls: kg.balls, strikes: kg.strikes }, this.atBatPrev);
+    this.duelSwingDone = false;
+    const cfg = this.getDifficultyConfig(kg.difficulty);
+    this.startPitchFlight(pitch, cfg.pitchDur);
+    if (kg.pitchInfo) kg.pitchInfo.revealed = true;
+    kg.lastBanner = `${spec.type} · ${Math.round(mph)} mph`;
+    this.callbacks.onKidGameUpdate?.({ ...kg });
+  }
+
+  private duelStrike(msg: string, looking: boolean): boolean {
+    const kg = this.kidGame;
+    const d = kg.duel;
+    if (!d) return false;
+    kg.strikes += 1;
+    if (kg.strikes >= 3) {
+      d.k += 1;
+      kg.outs += 1;
+      kg.strikes = 0;
+      kg.balls = 0;
+      kg.abMarks = [];
+      this.audio.playUmpireCall('out');
+      this.audio.playCheer(0.7);
+      this.cheerTimer = 2.4;
+      kg.lastBanner = `STRIKEOUT! ${d.batter.name} ${looking ? 'is caught looking' : 'goes down swinging'} (${kg.outs} out${kg.outs === 1 ? '' : 's'})`;
+      this.callbacks.onCommentary?.(`Struck him out! ${d.batter.name} ${looking ? 'watched strike three' : 'swung through it'}.`, 'pbp');
+      this.nextDuelBatter();
+      if (kg.outs >= 3) return this.duelInningEnd();
+      return false;
+    }
+    this.audio.playUmpireCall('strike');
+    kg.lastBanner = `${msg} (${kg.balls}-${kg.strikes})`;
+    return false;
+  }
+
+  private duelBall(): boolean {
+    const kg = this.kidGame;
+    const d = kg.duel;
+    if (!d) return false;
+    kg.balls += 1;
+    if (kg.balls >= 4) {
+      kg.balls = 0;
+      kg.strikes = 0;
+      kg.abMarks = [];
+      const runs = this.forceWalk();
+      kg.awayScore += runs;
+      d.r += runs;
+      d.bb += 1;
+      kg.lastBanner = `Ball four — ${d.batter.name} walks${runs ? ' and a run is forced in' : ''}.`;
+      this.nextDuelBatter();
+      return false;
+    }
+    kg.lastBanner = `Ball ${kg.balls} (${kg.balls}-${kg.strikes})`;
+    return false;
+  }
+
+  private nextDuelBatter() {
+    const d = this.kidGame.duel;
+    if (!d || !this.duelLineup.length) return;
+    this.duelIdx = (this.duelIdx + 1) % this.duelLineup.length;
+    d.batter = { ...this.duelLineup[this.duelIdx] };
+    this.atBatPrev = undefined;
+  }
+
+  private duelInningEnd(): boolean {
+    const kg = this.kidGame;
+    kg.outs = 0;
+    kg.balls = 0;
+    kg.strikes = 0;
+    kg.bases = [false, false, false];
+    if (kg.inning >= kg.totalInnings) return this.endMatch();
+    const rate = this.careerLevel?.otherSideRunRate ?? 0.3;
+    const ours = Math.random() < rate ? 1 : 0;
+    kg.homeScore += ours;
+    kg.inning += 1;
+    kg.lastBanner = `Side retired!${ours ? ' Your offense adds a run.' : ''} Inning ${kg.inning}.`;
+    return false;
+  }
+
+  // ------------------------------------------------------------------ Career
+  public startCareerLevel(level: CareerLevel, perks: { contact: number; power: number; eye: number; clutch: number; command: number }) {
+    this.startKidGame(level.difficulty, level.kind === 'pitch' ? 'duel' : 'career');
+    this.envLock = null;
+    this.setHourOfDay(level.hour);
+    this.setWeather(level.weather);
+    this.envLock = { hour: level.hour, weather: level.weather };
+    this.perks = { ...perks };
+    this.careerLevel = level;
+    const kg = this.kidGame;
+    if (level.kind === 'pitch') {
+      this.setupDuel(level.difficulty, level);
+    } else {
+      kg.inning = level.setup.startInning;
+      kg.totalInnings = level.setup.startInning + level.setup.innings - 1;
+      kg.outs = level.setup.outs;
+      kg.bases = [...level.setup.bases] as [boolean, boolean, boolean];
+      kg.homeScore = level.setup.home;
+      kg.awayScore = level.setup.away;
+      if (level.pitcher) {
+        this.atBatPitcher = level.pitcher;
+        kg.opponent = { name: level.pitcher.name, team: level.pitcher.team, bio: level.pitcher.bio };
+      }
+      kg.reach = this.batterReach();
+      kg.lastBanner = `${level.title} — ${level.setting}`;
+      kg.hintText = kg.reach ? 'Drag the circle where the ball will cross. Space or tap to swing.' : 'Space or tap SWING when the ball reaches the plate.';
+    }
+    kg.career = { levelId: level.id, title: level.title, objectives: level.objectives.map((o) => ({ label: o.label, done: false })) };
+    this.returnCameraToPlate();
+    this.syncMatchToScoreboard();
+    this.updateScoreboardTexture();
+    this.callbacks.onGameUpdate({ ...this.gameState });
+    this.emitKid();
+  }
+
+  public setPerks(perks: { contact: number; power: number; eye: number; clutch: number; command: number }) {
+    this.perks = { ...perks };
+    this.kidGame.reach = this.batterReach();
   }
 
   private recordMatchStrike(msg: string): boolean {
@@ -1436,6 +1826,13 @@ export class VictoryFieldEngine {
       this.kidGame.strikes = 0;
       this.kidGame.balls = 0;
       this.kidGame.outs += 1;
+      this.kidGame.abMarks = [];
+      this.atBatPrev = undefined;
+      if (this.kidGame.stats) {
+        this.kidGame.stats.k += 1;
+        this.kidGame.stats.pa += 1;
+        this.kidGame.stats.ab += 1;
+      }
       if (this.kidGame.outs >= 3) {
         return this.handleInningEnd();
       }
@@ -1450,41 +1847,110 @@ export class VictoryFieldEngine {
   }
 
   private handleInningEnd(): boolean {
-    this.kidGame.outs = 0;
-    this.kidGame.bases = [false, false, false];
-    if (this.kidGame.inning >= this.kidGame.totalInnings && this.kidGame.homeScore !== this.kidGame.awayScore) {
-      this.kidGame.phase = 'finished';
-      const won = this.kidGame.homeScore > this.kidGame.awayScore;
-      this.kidGame.lastBanner = won
-        ? `INDIANS WIN ${this.kidGame.homeScore}–${this.kidGame.awayScore}!`
-        : `Final: Toledo ${this.kidGame.awayScore}–${this.kidGame.homeScore}`;
-      this.callbacks.onRoundFinished?.({
-        mode: this.kidGame.mode,
-        difficulty: this.kidGame.difficulty,
-        score: this.kidGame.score,
-        homeRuns: this.kidGame.homeRuns,
-        hits: this.kidGame.hits,
-      });
-      if (won) {
-        this.cheerTimer = 5.0;
-        this.spawnConfetti(new THREE.Vector3(0, 2, -20));
-        this.callbacks.onCommentary?.(
-          `Indians win it ${this.kidGame.homeScore} to ${this.kidGame.awayScore} at Victory Field!`,
-          'pbp',
-          true,
-        );
-      }
-      return true;
+    const kg = this.kidGame;
+    kg.outs = 0;
+    kg.bases = [false, false, false];
+    kg.abMarks = [];
+    const career = kg.mode === 'career';
+    if (kg.inning >= kg.totalInnings && (career || kg.homeScore !== kg.awayScore)) {
+      return this.endMatch();
     }
-    // Simulate quick Toledo top-of-next-inning turn
-    const awayRuns = Math.random() < 0.42 ? 1 : Math.random() < 0.14 ? 2 : 0;
-    this.kidGame.awayScore += awayRuns;
-    this.kidGame.inning += 1;
-    this.kidGame.lastBanner =
+    // Opponent's half-inning is simulated quickly
+    const rate = career ? (this.careerLevel?.otherSideRunRate ?? 0) : 0.42;
+    const awayRuns = Math.random() < rate ? (Math.random() < 0.25 ? 2 : 1) : 0;
+    kg.awayScore += awayRuns;
+    kg.inning += 1;
+    const opp = kg.opponent?.team ?? 'Toledo';
+    kg.lastBanner =
       awayRuns > 0
-        ? `3 outs! Toledo scored ${awayRuns} — Bot ${this.kidGame.inning} up!`
-        : `3 outs! Scoreless frame — Bot ${this.kidGame.inning} up!`;
+        ? `3 outs! ${opp} scored ${awayRuns} — your half of the ${kg.inning}${this.ordinal(kg.inning)} is up!`
+        : `3 outs! Scoreless frame — your half of the ${kg.inning}${this.ordinal(kg.inning)} is up!`;
     return false;
+  }
+
+  private ordinal(n: number) {
+    const s = ['th', 'st', 'nd', 'rd'];
+    const v = n % 100;
+    return s[(v - 20) % 10] || s[v] || s[0];
+  }
+
+  /** Ends a match, Career level or Pitcher's Duel and reports the result. */
+  private endMatch(): boolean {
+    const kg = this.kidGame;
+    kg.phase = 'finished';
+    const won = kg.homeScore > kg.awayScore;
+    const opp = kg.opponent?.team ?? 'Toledo';
+    kg.lastBanner = won
+      ? `${kg.mode === 'match' ? 'INDIANS WIN' : 'YOU WIN'} ${kg.homeScore}–${kg.awayScore}!`
+      : `Final: ${opp} ${kg.awayScore}–${kg.homeScore}`;
+    if (this.careerLevel) this.finishCareer(won);
+    this.callbacks.onRoundFinished?.({
+      mode: kg.mode,
+      difficulty: kg.difficulty,
+      score: kg.score,
+      homeRuns: kg.homeRuns,
+      hits: kg.hits,
+    });
+    const celebrate = kg.career ? !!kg.career.won : won;
+    if (celebrate) {
+      this.cheerTimer = 5.0;
+      this.spawnConfetti(new THREE.Vector3(0, 2, -20));
+      this.rigs?.play('pitcher', 'celebrate');
+      this.callbacks.onCommentary?.(
+        kg.mode === 'match' ? `Indians win it ${kg.homeScore} to ${kg.awayScore} at Victory Field!` : `That's the ballgame! ${kg.lastBanner}`,
+        'pbp',
+        true,
+      );
+    }
+    return true;
+  }
+
+  /** Walk-off: the home side takes the lead in the last inning. */
+  private checkWalkoff(): boolean {
+    const kg = this.kidGame;
+    if ((kg.mode === 'match' || kg.mode === 'career') && kg.inning >= kg.totalInnings && kg.homeScore > kg.awayScore) {
+      this.rigs?.play('batter', 'celebrate');
+      this.callbacks.onCommentary?.('Walk-off! They are mobbing at home plate!', 'pbp', true);
+      return this.endMatch();
+    }
+    return false;
+  }
+
+  private evaluateObjectives(final: boolean, won: boolean) {
+    const lvl = this.careerLevel;
+    if (!lvl) return [];
+    const st = this.kidGame.stats ?? { pa: 0, ab: 0, h: 0, hr: 0, xbh: 0, rbi: 0, bb: 0, k: 0, maxEv: 0, onbase: 0 };
+    const d = this.kidGame.duel;
+    return lvl.objectives.map((o) => {
+      let done = false;
+      switch (o.type) {
+        case 'win': done = final && won; break;
+        case 'hits': done = st.h >= o.target; break;
+        case 'hr': done = st.hr >= o.target; break;
+        case 'rbi': done = st.rbi >= o.target; break;
+        case 'xbh': done = st.xbh >= o.target; break;
+        case 'walks': done = st.bb >= o.target; break;
+        case 'onbase': done = st.onbase >= o.target; break;
+        case 'ev': done = st.maxEv >= o.target; break;
+        case 'maxK': done = final && st.k <= o.target; break;
+        case 'k': done = (d?.k ?? 0) >= o.target; break;
+        case 'maxRuns': done = final && (d?.r ?? 0) <= o.target; break;
+        case 'maxWalks': done = final && (d?.bb ?? 0) <= o.target; break;
+      }
+      return { label: o.label, done };
+    });
+  }
+
+  private finishCareer(won: boolean) {
+    const lvl = this.careerLevel;
+    const kg = this.kidGame;
+    if (!lvl || !kg.career) return;
+    const objs = this.evaluateObjectives(true, won);
+    const passed = objs[0]?.done ?? false;
+    const stars = passed ? 1 + objs.slice(1).filter((o) => o.done).length : 0;
+    kg.career = { ...kg.career, objectives: objs, won: passed, stars };
+    kg.lastBanner = passed ? `${lvl.title} complete! ${'★'.repeat(stars)}${'☆'.repeat(3 - stars)}` : `${lvl.title}: objective missed. Try again!`;
+    this.callbacks.onCareerFinished?.({ levelId: lvl.id, won: passed, stars, objectives: objs });
   }
 
   private spawnConfetti(origin: THREE.Vector3) {
@@ -1715,48 +2181,50 @@ export class VictoryFieldEngine {
         pitcher.rightArm.rotation.x = THREE.MathUtils.damp(pitcher.rightArm.rotation.x, 0.7, 8, dt);
       }
 
-      // Smooth arc shaped by pitch type (Curveball breaks sideways, Changeup floats!)
+      // Pitch flight: aimed line plus late break that finishes exactly at the plate crossing point
+      const pt = this.atBatPitch;
       const t = THREE.MathUtils.clamp(p, 0, 1.15);
-      const z = THREE.MathUtils.lerp(-56.5, 2.2, t);
-      const curveX =
-        this.kidGame.pitchKind === 'Curveball'
-          ? Math.sin(Math.min(1, t) * Math.PI) * 3.8
-          : this.kidGame.pitchKind === 'Changeup'
-            ? Math.sin(Math.min(1, t) * Math.PI) * -1.4
-            : 0;
-      const arcBoost =
-        this.kidGame.pitchKind === 'Changeup'
-          ? 5.0
-          : this.kidGame.difficulty === 'easy'
-            ? 4.2
-            : this.kidGame.difficulty === 'allstar'
-              ? 2.2
-              : 1.0;
-      const y = THREE.MathUtils.lerp(5.8, 2.9, Math.min(1, t)) + Math.sin(Math.min(1, t) * Math.PI) * arcBoost;
-      this.actors.baseball.position.set(curveX, y, z);
+      if (pt) {
+        const bx = -pt.breakX;
+        const sx = 0.8;
+        const sy = 5.9;
+        const sz = -56.5;
+        const tt = Math.min(1, t);
+        const ex = pt.x - bx;
+        const ey = pt.y - pt.breakY;
+        let x = sx + (ex - sx) * tt + bx * tt * tt;
+        let y = sy + (ey - sy) * tt + pt.breakY * tt * tt + Math.sin(tt * Math.PI) * 0.9 * (92 / pt.mph);
+        const z = Math.min(4.6, THREE.MathUtils.lerp(sz, 0, t));
+        if (t > 1) {
+          const k = t - 1;
+          x += (pt.x - sx) * k * 0.2;
+          y -= k * 3;
+        }
+        this.actors.baseball.position.set(x, Math.max(0.5, y), z);
+        const info = this.kidGame.pitchInfo;
+        if (info) {
+          info.progress = t;
+          const revealAt =
+            this.kidGame.mode === 'duel' || this.kidGame.difficulty === 'easy'
+              ? 0
+              : (this.kidGame.difficulty === 'allstar' ? 0.32 : 0.5) - this.perks.eye * 0.07;
+          info.revealed = t >= revealAt;
+        }
+        // In Pitcher's Duel the AI hitter swings on his own timing
+        if (this.kidGame.mode === 'duel' && !this.duelSwingDone && this.duelAiSwing?.swing && this.duelAiSwing.input) {
+          if (t >= 0.97 + this.duelAiSwing.input.timingErr) {
+            this.duelSwingDone = true;
+            this.kidSwung = true;
+            this.kidSwingTimer = 0.001;
+            this.rigs?.play('batter', 'swing', 0.1);
+            this.resolveContact(pt, evaluateSwing(pt, this.duelAiSwing.input), false);
+          }
+        }
+      }
 
-      if (p >= 1.16) {
-        let finished = false;
+      if (this.kidGame.phase === 'pitching' && p >= 1.16) {
         this.audio.playMittPop();
-        if (this.kidGame.mode === 'derby') {
-          this.kidGame.pitchesLeft = Math.max(0, this.kidGame.pitchesLeft - 1);
-          this.kidGame.streak = 0;
-          this.kidGame.lastBanner = 'Watch the ball and tap SWING in the green zone!';
-        } else if (this.kidGame.mode === 'practice') {
-          this.kidGame.lastBanner = 'Took that pitch — try swinging when the dot hits gold!';
-        } else {
-          this.kidGame.streak = 0;
-          finished = this.recordMatchStrike('Called strike!');
-        }
-        this.kidGame.lastPoints = 0;
-        if (!finished) {
-          this.kidGame.phase = 'result';
-          this.kidResultTimer = 1.65;
-        }
-        this.syncMatchToScoreboard();
-        this.updateScoreboardTexture();
-        this.callbacks.onGameUpdate({ ...this.gameState });
-        this.callbacks.onKidGameUpdate?.({ ...this.kidGame });
+        this.finishTakenPitch();
       } else if (this.elapsed - this.lastKidEmit > 0.03) {
         this.lastKidEmit = this.elapsed;
         this.callbacks.onKidGameUpdate?.({ ...this.kidGame });
@@ -2471,6 +2939,9 @@ export class VictoryFieldEngine {
     } else {
       this.updateBaseballGame(dt);
     }
+    const ump = this.actors.players.umpire;
+    if (ump) ump.group.visible = !(this.kidGame.active && this.kidGame.mode !== 'duel');
+    this.rigs?.update(dt);
     this.updateRowdieAndCrowd(dt);
     this.updateWeatherAndCity(dt);
     this.updateCamera(dt);
